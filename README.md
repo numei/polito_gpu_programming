@@ -4,10 +4,10 @@ Shared C++17 modules for the [PoliTo GPU Programming project](LBVH_Collision_Det
 The single-threaded CPU LBVH is the performance baseline. An exhaustive AABB check
 provides the reference set of overlapping object pairs.
 
-The [construction and traversal interface](docs/tree_contract.md) lets both students
-start independently. The CPU builder produces a tree that can be uploaded for
-traversal. Either GPU builder can later populate the same arrays directly.
-CUDA implementations of C1, C2, T1 and T2 are separate project milestones.
+The [construction and traversal interface](docs/tree_contract.md) supports
+both an uploaded CPU tree and a tree built directly on the GPU by the
+[C1 baseline](docs/superpowers/specs/2026-12-28-c1-design.md).
+C2 and the GPU traversal variants T1 and T2 remain separate milestones.
 
 ## Build and check
 
@@ -80,9 +80,9 @@ Each stack pop counts as a node visit, including a rejected subtree.
 The tree is validated during warm-up. The `verified` column records whether
 the final measured pair set also passed exhaustive comparison.
 
-## Optional CUDA handoff check
+## C1 CUDA construction
 
-On a CUDA machine with NVCC, Thrust and a compatible GPU, select the target
+On a CUDA machine with NVCC, CUB, Thrust and a compatible GPU, select the target
 architecture for that machine. For example, on a V100 run
 
 ```sh
@@ -91,8 +91,36 @@ cmake --build build-cuda --parallel
 ctest --test-dir build-cuda --output-on-failure
 ```
 
-The additional [device test](tests/device_tree_test.cu) uploads a CPU tree,
-reads its links and Morton order on the device, writes an independent set
-of output buffers, then downloads and validates the result. For integration,
-link the `lbvh` target and use [DeviceTree](include/lbvh/device_tree.cuh) from
-a CUDA C++17 translation unit.
+Link `lbvh_c1` from CUDA C++17. The library is also available with
+`-DBUILD_TESTING=OFF`. C1 reduces the scene bounds, sorts composite Morton
+keys, expands one tree level at a time and merges bounds in reverse order.
+The host reads the queue status after each expansion. The
+[builder](include/lbvh/build_c1.cuh) synchronizes its stream before return.
+
+```cpp
+#include "lbvh/build_c1.cuh"
+#include "lbvh/device_tree.cuh"
+
+// boxes is a host vector in original ID order. Validate it before upload.
+for (const auto& box : boxes)
+    if (!lbvh::valid(box)) throw std::invalid_argument("invalid AABB");
+thrust::device_vector<lbvh::Aabb> input = boxes;
+lbvh::DeviceTree built(boxes.size());
+lbvh::build_c1(thrust::raw_pointer_cast(input.data()), built.buffers(), nullptr);
+lbvh::TreeView tree = built.view();
+```
+
+Keep `built` alive for all users of the view. T1 also needs the original
+device input. C1 uses signed CUB item counts and rejects N above `INT_MAX`.
+
+The [handoff test](tests/device_tree_test.cu) checks the device layout.
+The [C1 test](tests/build_c1_test.cu) compares downloaded GPU trees with the
+CPU builder, including all links, ranges, leaf IDs and bounds. It uses CPU
+queries to check the tree independently of future GPU traversal code.
+
+On the university cluster, submit `sbatch scripts/check_c1.sbatch` from the
+project root. The job selects `edu_v100` by default. For the A40 fallback,
+submit `sbatch --partition=edu_a40 scripts/check_c1.sbatch`. The job checks
+the library with tests disabled, runs the full CUDA-enabled Release suite,
+then runs four Compute Sanitizer tools on the smaller C1 cases. Logs, source
+hashes and the exit code are saved under `results/c1/<job-id>/`.
